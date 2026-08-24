@@ -12,12 +12,30 @@ esp32:
   board: esp32dev
   framework:
     type: arduino
+    # Fixes "Dropped N inbound MQTT events" during the retained-message
+    # burst on every connect - a known, currently-open ESPHome issue
+    # (esphome/esphome#16675) with these exact symptoms and log format.
+    # The Arduino framework's MQTT client is limited by these ESP-IDF
+    # sdkconfig values underneath; the real defaults are apparently too
+    # small to absorb a burst of retained messages arriving in rapid
+    # succession. Values below match the issue's reported mitigation.
+    sdkconfig_options:
+      CONFIG_MQTT_EVENT_QUEUE_SIZE: "96"
+      CONFIG_MQTT_TASK_STACK_SIZE: "6144"
+      CONFIG_MQTT_BUFFER_SIZE: "16384"
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
 
+# This device is entirely MQTT-driven and exposes no entities to Home
+# Assistant (the text_sensor below is internal), so nothing ever connects
+# to it as an API client. The api: component's default reboot_timeout
+# (15 min) was rebooting it on a clockwork ~15-minute cycle as a result -
+# confirmed via device logs ("[E][api:154]: No clients; rebooting"). 0s
+# disables that timeout-triggered reboot entirely.
 api:
+  reboot_timeout: 0s
 ota:
   platform: esphome
 
@@ -229,11 +247,13 @@ display:
       it.line(clock_cx, clock_cy, clock_cx + 3, clock_cy, Color(225, 228, 235));
 
       // msg_time[i] is the full ISO 8601 timestamp, e.g.
-      // "2026-08-21T18:08:53.884+00:00" - take just the HH:MM portion.
+      // "2026-08-21T18:08:53.884+00:00" - pull out DD.MM. and HH:MM.
       const std::string &full_ts = id(msg_time)[i];
+      std::string date_label =
+          full_ts.size() >= 10 ? full_ts.substr(8, 2) + "." + full_ts.substr(5, 2) + "." : "";
       std::string hhmm = full_ts.size() >= 16 ? full_ts.substr(11, 5) : full_ts;
-      char time_label[16];
-      snprintf(time_label, sizeof(time_label), "%s UTC", hhmm.c_str());
+      char time_label[24];
+      snprintf(time_label, sizeof(time_label), "%s %s UTC", date_label.c_str(), hhmm.c_str());
       it.print(clock_cx + 14, clock_cy - 8, id(font_meta), Color(225, 228, 235), time_label);
 
       // --- New-message flash: colored left edge bar, fades out over a few redraws ---
@@ -318,6 +338,19 @@ globals:
   # the buffer (genuinely newest) - the 4s auto-advance pauses for a few
   # seconds after this to avoid racing a startup burst away from newest.
   - id: last_jump_millis
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # Last time a forced display redraw actually happened - rate-limits
+  # id(main_display).update() calls so a retained-message burst on connect
+  # can't trigger dozens of expensive redraws (word-wrap does many
+  # get_text_bounds calls) back-to-back. Confirmed via device logs: MQTT's
+  # inbound event queue was overflowing ("Dropped N inbound MQTT events")
+  # and both mqtt/display components were blowing past their expected
+  # per-loop time budget during a burst - a very plausible cause of
+  # watchdog-triggered reboots. The periodic 1s redraw catches up regardless
+  # of anything skipped here, so nothing is lost by rate-limiting this.
+  - id: last_forced_update_millis
     type: uint32_t
     restore_value: false
     initial_value: '0'
@@ -483,5 +516,12 @@ text_sensor:
             });
 
             // Force an immediate redraw instead of waiting for the display's
-            // own 1s update_interval to come around on its own.
-            id(main_display).update();
+            // own 1s update_interval to come around on its own - but rate
+            // limited, so a retained-message burst can't trigger dozens of
+            // expensive redraws back-to-back. The periodic redraw picks up
+            // anything skipped here within a second regardless.
+            uint32_t now_ms = millis();
+            if (now_ms - id(last_forced_update_millis) > 300) {
+              id(main_display).update();
+              id(last_forced_update_millis) = now_ms;
+            }
